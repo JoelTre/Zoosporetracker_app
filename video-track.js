@@ -122,7 +122,7 @@ async function createVideoTrackGpuAlignment() {
         let d=diff(points[o+2u],image[i])+diff(points[o+4u],image[i-2u])+diff(points[o+5u],image[i+2u])+diff(points[o+6u],image[i-2u*p.width])+diff(points[o+7u],image[i+2u*p.width]);
         let wt=f32(min(32u,max(1u,points[o+3u])));total+=min(60.0,d/5.0)*wt;weight+=wt;count++;
       }
-      if(count<max(12u,(p.n+1u)/2u)){scores[c]=1e30;}else{scores[c]=total/weight;}
+      if(count<max(12u,(p.n+1u)/2u)){scores[c]=1e30;}else{scores[c]=total/weight+20.0*(1.0-f32(count)/f32(p.n));}
     }`});
   const info=await module.getCompilationInfo(),errors=info.messages.filter(m=>m.type==='error');if(errors.length)throw new Error(errors.map(m=>m.message).join('; '));
   const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}});
@@ -153,13 +153,30 @@ function videoTrackFeatures(image,w,h,contrast=8) {
   }
   return points;
 }
+// Compare pixels near selected features; capped differences reduce moving-object influence.
+function videoTrackPixelScore(reference,current,points,w,h,dx,dy,scale) {
+  const seen=new Set(); let sum=0,overlap=0,detail=0;
+  for(const p of points) for(let oy=-2;oy<=2;oy++) for(let ox=-2;ox<=2;ox++) {
+    const x=p.x+ox,y=p.y+oy;
+    if(x<0||x>=w||y<0||y>=h)continue;
+    const key=y*w+x;if(seen.has(key))continue;seen.add(key);
+    const rx=Math.round(dx+scale*x),ry=Math.round(dy+scale*y);
+    if(rx<1||rx>=w-1||ry<1||ry>=h-1)continue;
+    const i=ry*w+rx;
+    if(Math.abs(reference[i+1]-reference[i-1])+Math.abs(reference[i+w]-reference[i-w])>=8)detail++;
+    sum+=Math.min(40,Math.abs(current[key]-reference[i]));overlap++;
+  }
+  if(overlap<12 || overlap<seen.size*.5 || detail<Math.max(4,overlap*.05))return Infinity;
+  return sum/overlap+20*(1-overlap/seen.size);
+}
 // Current (x,y) maps to reference (dx + scale*x, dy + scale*y).
 function videoTrackFeatureScore(reference,points,w,h,dx,dy,scale=1) {
-  let total=0,count=0,weightTotal=0; const regions=new Float64Array(8),regionCounts=new Uint16Array(8);
+  let total=0,count=0,detailCount=0,weightTotal=0; const regions=new Float64Array(8),regionCounts=new Uint16Array(8);
   for(const p of points) {
     const x=Math.round(dx+scale*p.x),y=Math.round(dy+scale*p.y);
     if(x<2||x>=w-2||y<2||y>=h-2)continue;
     const i=y*w+x, offsets=[-2,2,-2*w,2*w];
+    if(Math.abs(reference[i+1]-reference[i-1])+Math.abs(reference[i+w]-reference[i-w])>=8) detailCount++;
     let diff=Math.abs(p.value-reference[i]);
     // Compare a small neighbourhood, not only the brightness of an edge pixel.
     for(let k=0;k<4;k++) diff+=Math.abs(p.patch[k]-reference[i+offsets[k]]);
@@ -169,8 +186,8 @@ function videoTrackFeatureScore(reference,points,w,h,dx,dy,scale=1) {
     const region=Math.min(3,Math.floor(p.x*4/w))+4*Math.min(1,Math.floor(p.y*2/h));
     total+=diff*weight;weightTotal+=weight;count++;regions[region]+=diff;regionCounts[region]++;
   }
-  if(count<Math.max(12,points.length*.5))return {score:Infinity,regions,regionCounts};
-  return {score:total/weightTotal,regions,regionCounts};
+  if(count<Math.max(12,points.length*.5))return {score:Infinity,regions,regionCounts,detailCount,count};
+  return {score:total/weightTotal+20*(1-count/points.length),regions,regionCounts,detailCount,count};
 }
 function videoTrackMatch(reference,current,w,h,predicted={dx:0,dy:0,scale:1},threshold=10,settings={}) {
   const points=videoTrackFeatures(current,w,h,settings.contrast ?? 8).filter(p => !settings.rowRange || (p.y >= settings.rowRange[0]+2 && p.y < settings.rowRange[1]-2));
@@ -179,11 +196,16 @@ function videoTrackMatch(reference,current,w,h,predicted={dx:0,dy:0,scale:1},thr
   const radius=Math.max(10,Math.round(Math.min(w,h)*(settings.radius ?? .05))), cx=Math.round(predicted.dx),cy=Math.round(predicted.dy);
   const anchor=settings.searchAnchor ?? predicted, maxDistance=settings.maxDistance ?? Infinity;
   const withinLimit=(dx,dy)=>Math.hypot((dx-anchor.dx)*(settings.sourcePixelX ?? 1),(dy-anchor.dy)*(settings.sourcePixelY ?? 1))<=maxDistance+1e-9;
+  const promising=new Map();
   const scoreAt=(dx,dy,scale,phase)=>{
     const index=(dy-cy+radius)*(radius*2+1)+(dx-cx+radius);
     const cached=phase==='local' && settings.gpuScores && scale===predicted.scale ? settings.gpuScores[index] : undefined;
     const result=cached===undefined ? videoTrackFeatureScore(reference,points,w,h,dx,dy,scale) : {score:cached>=1e29?Infinity:cached};
     settings.trace?.push({dx,dy,scale,score:result.score,phase});
+    if(settings.pixelRefine && phase!=='rival check' && Number.isFinite(result.score)) {
+      const key=`${Math.floor(dx/4)},${Math.floor(dy/4)},${scale}`, adjusted=result.score+Math.hypot(dx-cx,dy-cy)*.01;
+      if(!promising.has(key) || adjusted<promising.get(key).score) promising.set(key,{dx,dy,scale,score:adjusted});
+    }
     return result;
   };
   function search(scale,range,step) {
@@ -228,6 +250,30 @@ function videoTrackMatch(reference,current,w,h,predicted={dx:0,dy:0,scale:1},thr
     for(let i=0;i<8;i++)if(translation.raw.regionCounts[i]>=3&&zoom.raw.regionCounts[i]>=3){eligible++;if(zoom.raw.regions[i]/zoom.raw.regionCounts[i]+1<translation.raw.regions[i]/translation.raw.regionCounts[i]*.85)improved++;}
     if(eligible>=3&&improved>=Math.max(3,Math.ceil(eligible*.6)))best=zoom;
   }
+  // Refine a small set of spatially distinct feature candidates with pixel comparisons.
+  let refinedRival=Infinity;
+  if(settings.pixelRefine && Number.isFinite(best.score)) {
+    const candidates=[{dx:best.dx,dy:best.dy,scale:best.scale,score:best.score},...promising.values()]
+      .sort((a,b)=>a.score-b.score);
+    const chosen=[];
+    for(const candidate of candidates) {
+      if(candidate.scale!==best.scale)continue;
+      if(chosen.some(p=>p.scale===candidate.scale && Math.hypot(p.dx-candidate.dx,p.dy-candidate.dy)<3))continue;
+      chosen.push(candidate);if(chosen.length===12)break;
+    }
+    const refined=chosen.map(candidate=>{
+      const raw=videoTrackFeatureScore(reference,points,w,h,candidate.dx,candidate.dy,candidate.scale);
+      const pixel=videoTrackPixelScore(reference,current,points,w,h,candidate.dx,candidate.dy,candidate.scale);
+      const score=(raw.score+pixel)/2+Math.hypot(candidate.dx-cx,candidate.dy-cy)*.01;
+      settings.trace?.push({...candidate,score,phase:'pixel refinement'});
+      return {...candidate,score,raw};
+    }).filter(candidate=>Number.isFinite(candidate.score)).sort((a,b)=>a.score-b.score);
+    if(refined.length) {
+      best=refined[0];
+      const other=refined.find(p=>Math.hypot(p.dx-best.dx,p.dy-best.dy)>=3);
+      if(other)refinedRival=other.score;
+    } else best={...best,score:Infinity};
+  }
   // A similarly good distant match or a high residual means the estimate is ambiguous.
   let rival=Infinity;
   for(let dy=cy-radius;dy<=cy+radius;dy+=2)for(let dx=cx-radius;dx<=cx+radius;dx+=2){
@@ -236,8 +282,9 @@ function videoTrackMatch(reference,current,w,h,predicted={dx:0,dy:0,scale:1},thr
   }
   let reason=null;
   if(!Number.isFinite(best.score)) reason='insufficient overlap';
+  else if(best.raw && best.raw.detailCount < Math.max(12,best.raw.count*.25)) reason='too little overlapping reference detail';
   else if(best.score>threshold*2+4) reason=`poor match (score ${best.score.toFixed(1)})`;
-  else if(rival<best.score+Math.max(.7,best.score*.08)) reason='multiple similar matches';
+  else if((settings.pixelRefine ? refinedRival : rival)<best.score+Math.max(.7,best.score*.08)) reason='multiple similar matches';
   else if(Number.isFinite(maxDistance) && Math.hypot((best.dx-anchor.dx)*(settings.sourcePixelX ?? 1),(best.dy-anchor.dy)*(settings.sourcePixelY ?? 1)) >= maxDistance-Math.max(settings.sourcePixelX ?? 1,settings.sourcePixelY ?? 1)) reason='search limit reached; increase maximum search distance';
   return {...best,uncertain:reason!==null,reason,featureCount:points.length};
 }
@@ -247,7 +294,10 @@ function videoTrackMatch(reference,current,w,h,predicted={dx:0,dy:0,scale:1},thr
 function videoTrackDirectionalMatch(reference,current,w,h,anchor,largest,rowRange,threshold,settings={}) {
   const scale=largest.scale, fallback={dx:largest.dx,dy:largest.dy,scale,uncertain:true,score:Infinity};
   const dx=largest.dx-anchor.dx,dy=largest.dy-anchor.dy,length=Math.hypot(dx,dy);
-  if(length<1e-6) return {...fallback,reason:'largest block has no measurable movement direction'};
+  if(length<1e-6) {
+    // Without a direction, use the same two-dimensional search as the largest block.
+    return videoTrackMatch(reference,current,w,h,{...anchor,scale},threshold,{...settings,rowRange,zoom:false,gpuScores:undefined});
+  }
   const points=[], top=Math.max(0,Math.floor(rowRange[0])),bottom=Math.min(h,Math.ceil(rowRange[1]));
   for(let tx=2;tx<w-2;tx+=24){
     const candidates=[];
@@ -264,30 +314,44 @@ function videoTrackDirectionalMatch(reference,current,w,h,anchor,largest,rowRang
   for(let t=0;t<=maxDistance/stepSize+1;t++){
     const x=Math.round(anchor.dx+ux*t),y=Math.round(anchor.dy+uy*t),key=x+','+y;
     if(visited.has(key) || Math.hypot((x-anchor.dx)*px,(y-anchor.dy)*py)>maxDistance+1e-9)continue;
-    visited.add(key);let sum=0,weight=0,count=0;
+    visited.add(key);let sum=0,weight=0,count=0,detailCount=0;
     for(const p of points){
       const rx=Math.round(x+scale*p.x),ry=Math.round(y+scale*p.y);
       if(rx<2||rx>=w-2||ry<0||ry>=h)continue;
       const i=ry*w+rx, diff=Math.min(60,(Math.abs(p.values[0]-reference[i-2])+Math.abs(p.values[1]-reference[i])+Math.abs(p.values[2]-reference[i+2]))/3), wt=Math.min(32,Math.max(1,p.strength));
+      if(Math.abs(reference[i+1]-reference[i-1])>=8) detailCount++;
       sum+=diff*wt;weight+=wt;count++;
     }
-    const score=count>=Math.max(4,points.length*.5)?sum/weight:Infinity;
-    const candidate={dx:x,dy:y,scale,score,phase:'directional search'};candidates.push(candidate);settings.trace?.push(candidate);
+    const score=count>=Math.max(4,points.length*.5)?sum/weight+20*(1-count/points.length):Infinity;
+    const candidate={dx:x,dy:y,scale,score,detailCount,count,phase:'directional search'};candidates.push(candidate);settings.trace?.push(candidate);
   }
   const ordered=candidates.filter(p=>Number.isFinite(p.score)).sort((a,b)=>a.score-b.score);
   if(!ordered.length)return {...fallback,reason:'insufficient overlap in row block',featureCount:points.length};
   const best=ordered[0],rival=ordered.find(p=>Math.hypot(p.dx-best.dx,p.dy-best.dy)>=3);
   let reason=null;
-  if(best.score>threshold*2+4) reason=`poor block match (score ${best.score.toFixed(1)})`;
+  if(best.detailCount < Math.max(4,best.count*.25)) reason='too little overlapping reference detail in row block';
+  else if(best.score>threshold*2+4) reason=`poor block match (score ${best.score.toFixed(1)})`;
   else if(rival && rival.score<best.score+Math.max(.7,best.score*.08)) reason='multiple similar block matches';
   return {...best,uncertain:reason!==null,reason,featureCount:points.length};
 }
+// Move the live canvas into a modal so the same updating canvas is shown at either size.
+const videoTrackLiveDialog=$('#videoTrackLiveDialog'), videoTrackLiveCanvas=$('#videoTrackLive');
+$('#videoTrackLiveExpand').onclick=()=>{
+  $('#videoTrackLiveDialogContainer').append(videoTrackLiveCanvas);
+  videoTrackLiveCanvas.style.width='min(100%, calc((94vh - 90px) * 1.6))';videoTrackLiveCanvas.style.maxWidth='100%';videoTrackLiveCanvas.style.maxHeight='calc(94vh - 90px)';
+  videoTrackLiveDialog.showModal();
+};
+$('#videoTrackLiveClose').onclick=()=>videoTrackLiveDialog.close();
+videoTrackLiveDialog.onclose=()=>{
+  $('#videoTrackLiveContainer').append(videoTrackLiveCanvas);
+  videoTrackLiveCanvas.style.width='100%';videoTrackLiveCanvas.style.maxWidth='';videoTrackLiveCanvas.style.maxHeight='';
+};
 // Show every evaluated candidate for the uncertain frame without changing tracking decisions.
-function videoTrackReviewFrame({frame,current,reference,matches,width,height,sourceWidth,sourceHeight,reasons,setCancel,cancel}) {
-  const dialog=$('#videoTrackReview'), raw=$('#videoTrackReviewFrame'), overlay=$('#videoTrackReviewOverlay'), map=$('#videoTrackReviewMap');
+function videoTrackReviewFrame({frame,frameNumber,current,reference,matches,width,height,sourceWidth,sourceHeight,reasons,setCancel,cancel}) {
+  const dialog=$('#videoTrackReview'), overlay=$('#videoTrackReviewOverlay'), map=$('#videoTrackReviewMap');
   const matchSelect=$('#videoTrackReviewMatch'), positionSelect=$('#videoTrackReviewPosition'), info=$('#videoTrackReviewPositionInfo');
-  $('#videoTrackReviewReason').textContent=reasons.join('; ');
-  raw.width=width;raw.height=height;
+  $('#videoTrackReviewTitle').textContent=`Frame ${frameNumber}`;
+  $('#videoTrackReviewReason').textContent=reasons.length ? reasons.join('; ') : 'Match is not uncertain.';
   overlay.width=width;overlay.height=height;
   function grayCanvas(pixels) {
     if(!pixels) return null;
@@ -300,7 +364,7 @@ function videoTrackReviewFrame({frame,current,reference,matches,width,height,sou
   matchSelect.replaceChildren();
   for(let i=0;i<matches.length;i++) matchSelect.add(new Option(`${matches[i].name}${matches[i].match.uncertain ? ' — uncertain' : ''}`,String(i)));
   if(!matches.length) matchSelect.add(new Option('No match was searched for this frame',''));
-  let selected=0, dots=[], currentReview=null, zoom=1, panX=0, panY=0, drag=null, dragged=false;
+  let selected=0, dots=[], currentReview=null, zoom=1, panX=0, panY=0, drag=null, dragged=false, mapGeometry=null;
   function imageZoom(canvas,prefix,paint) {
     let factor=1,offsetX=0,offsetY=0,dragStart=null;
     const point=event=>{const r=canvas.getBoundingClientRect();return {x:(event.clientX-r.left)*canvas.width/r.width,y:(event.clientY-r.top)*canvas.height/r.height};};
@@ -320,7 +384,6 @@ function videoTrackReviewFrame({frame,current,reference,matches,width,height,sou
     canvas.onpointerup=canvas.onpointercancel=()=>{dragStart=null;canvas.style.cursor='grab';};
     render();return render;
   }
-  const renderRaw=imageZoom(raw,'videoTrackFrame',c=>c.drawImage(frame.canvas,0,0,width,height));
   let renderOverlay=()=>{};
   renderOverlay=imageZoom(overlay,'videoTrackOverlay',o=>{
     if(refCanvas)o.drawImage(refCanvas,0,0);
@@ -339,19 +402,20 @@ function videoTrackReviewFrame({frame,current,reference,matches,width,height,sou
     if(!currentReview || !currentReview.trace.length){info.textContent='No candidate positions were evaluated for this match.';return;}
     const trace=currentReview.trace;
     let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity,minScore=Infinity,maxScore=-Infinity;
-    for(const p of trace){minX=Math.min(minX,p.dx*sx);maxX=Math.max(maxX,p.dx*sx);minY=Math.min(minY,p.dy*sy);maxY=Math.max(maxY,p.dy*sy);if(Number.isFinite(p.score)){minScore=Math.min(minScore,p.score);maxScore=Math.max(maxScore,p.score);}}
+    for(const p of trace){if(p.phase==='manual position')continue;minX=Math.min(minX,p.dx*sx);maxX=Math.max(maxX,p.dx*sx);minY=Math.min(minY,p.dy*sy);maxY=Math.max(maxY,p.dy*sy);if(Number.isFinite(p.score)){minScore=Math.min(minScore,p.score);maxScore=Math.max(maxScore,p.score);}}
     if(!Number.isFinite(minScore)){minScore=0;maxScore=1;}
     const pad=28, spanX=Math.max(1,maxX-minX),spanY=Math.max(1,maxY-minY), scale=Math.min((map.width-2*pad)/spanX,(map.height-2*pad)/spanY);
     const cx=(minX+maxX)/2,cy=(minY+maxY)/2;
+    mapGeometry={cx,cy,scale};
     const screen=(x,y)=>({x:map.width/2+(x*sx-cx)*scale*zoom+panX,y:map.height/2+(y*sy-cy)*scale*zoom+panY});
     dots=trace.map((p,i)=>({...screen(p.dx,p.dy),i}));
     $('#videoTrackMapZoomLevel').textContent=`${Math.round(zoom*100)}%`;
     $('#videoTrackMapZoomOut').disabled=zoom<=1;
     $('#videoTrackMapZoomIn').disabled=zoom>=32;
-    for(const dot of dots){const p=trace[dot.i],t=Math.max(0,Math.min(1,(p.score-minScore)/Math.max(1,maxScore-minScore)));ctx.fillStyle=Number.isFinite(p.score)?`hsl(${120*(1-t)},85%,55%)`:'#8a9499';const cellWidth=sx*scale*zoom,cellHeight=sy*scale*zoom;const left=Math.floor(dot.x-cellWidth/2),top=Math.floor(dot.y-cellHeight/2),right=Math.ceil(dot.x+cellWidth/2),bottom=Math.ceil(dot.y+cellHeight/2);ctx.fillRect(left,top,right-left,bottom-top);}
+    for(const dot of dots){const p=trace[dot.i];if(p.phase==='manual position')continue;const t=Math.max(0,Math.min(1,(p.score-minScore)/Math.max(1,maxScore-minScore)));ctx.fillStyle=Number.isFinite(p.score)?`hsl(${120*(1-t)},85%,55%)`:'#8a9499';const cellWidth=sx*scale*zoom,cellHeight=sy*scale*zoom;const left=Math.floor(dot.x-cellWidth/2),top=Math.floor(dot.y-cellHeight/2),right=Math.ceil(dot.x+cellWidth/2),bottom=Math.ceil(dot.y+cellHeight/2);ctx.fillRect(left,top,right-left,bottom-top);}
     const best=currentReview.match;
     if(Number.isFinite(best.score)){ctx.strokeStyle='#36e9ed';ctx.lineWidth=2;ctx.beginPath();const point=screen(best.dx,best.dy);ctx.arc(point.x,point.y,8,0,Math.PI*2);ctx.stroke();}
-    if(candidate){const d=dots[selected];ctx.strokeStyle='white';ctx.lineWidth=2;ctx.beginPath();ctx.arc(d.x,d.y,5,0,Math.PI*2);ctx.stroke();info.textContent=`${candidate.phase}: x ${Math.round(candidate.dx*sx)} px, y ${Math.round(candidate.dy*sy)} px; scale ${candidate.scale.toFixed(3)}; score ${scoreText(candidate.score)}. Best match: ${scoreText(best.score)}${best.reason ? ` (${best.reason})` : ''}.`;}
+    if(candidate){const d=dots[selected];ctx.strokeStyle='white';ctx.lineWidth=2;ctx.beginPath();ctx.arc(d.x,d.y,5,0,Math.PI*2);ctx.stroke();info.textContent=`${candidate.phase}: x ${Math.round(candidate.dx*sx)} px, y ${Math.round(candidate.dy*sy)} px; scale ${candidate.scale.toFixed(3)}; ${candidate.phase==='manual position' ? 'not searched or scored' : `score ${scoreText(candidate.score)}`}. Best match: ${scoreText(best.score)}${best.reason ? ` (${best.reason})` : ''}.`;}
   }
   function selectMatch() {
     currentReview=matches[Number(matchSelect.value)] || null;positionSelect.replaceChildren();zoom=1;panX=panY=0;
@@ -378,16 +442,48 @@ function videoTrackReviewFrame({frame,current,reference,matches,width,height,sou
   map.onpointerdown=event=>{if(event.button!==0)return;drag={...mapPoint(event),panX,panY};dragged=false;map.setPointerCapture(event.pointerId);};
   map.onpointermove=event=>{if(!drag)return;const p=mapPoint(event),dx=p.x-drag.x,dy=p.y-drag.y;if(Math.hypot(dx,dy)>3)dragged=true;if(dragged){panX=drag.panX+dx;panY=drag.panY+dy;draw();}};
   map.onpointerup=()=>{drag=null;};map.onpointercancel=()=>{drag=null;dragged=true;};
-  map.onclick=event=>{if(dragged){dragged=false;return;}if(!dots.length)return;const {x,y}=mapPoint(event);let nearest=dots[0],distance=Infinity;for(const dot of dots){const d=Math.hypot(dot.x-x,dot.y-y);if(d<distance){distance=d;nearest=dot;}}selected=nearest.i;positionSelect.value=String(selected);draw();};
+  map.onclick=event=>{
+    if(dragged){dragged=false;return;}if(!dots.length || !mapGeometry)return;
+    const {x,y}=mapPoint(event), {cx,cy,scale}=mapGeometry;
+    const dx=Math.round(((x-map.width/2-panX)/(scale*zoom)+cx)/sx),dy=Math.round(((y-map.height/2-panY)/(scale*zoom)+cy)/sy);
+    const existing=currentReview.trace.findIndex(p=>p.dx===dx && p.dy===dy && p.phase!=='manual position');
+    if(existing>=0) selected=existing;
+    else {
+      const candidate={dx,dy,scale:currentReview.match.scale,score:Infinity,phase:'manual position'};
+      let index=currentReview.trace.findIndex(p=>p.phase==='manual position');
+      if(index<0){index=currentReview.trace.length;currentReview.trace.push(candidate);positionSelect.add(new Option('',String(index)));}
+      else currentReview.trace[index]=candidate;
+      positionSelect.options[index].textContent=`Manual position: (${Math.round(dx*sx)}, ${Math.round(dy*sy)}) px — not searched`;
+      selected=index;
+    }
+    positionSelect.value=String(selected);draw();
+  };
   matchSelect.value=String(Math.max(0,matches.findIndex(item=>item.match.uncertain)));selectMatch();
   return new Promise(resolve=>{
     let done=false;
-    const finish=stop=>{if(done)return;done=true;if(stop)cancel();if(dialog.open)dialog.close();setCancel(null);resolve();};
-    setCancel(()=>finish(true));
-    $('#videoTrackReviewContinue').onclick=()=>finish(false);
-    $('#videoTrackReviewCancel').onclick=()=>finish(true);
-    dialog.oncancel=event=>{event.preventDefault();finish(false);};
-    dialog.showModal();
+    const nextButton=$('#videoTrackReviewNext'), continueButton=$('#videoTrackReviewContinue');
+    nextButton.disabled=false; continueButton.disabled=false;
+    const finish=action=>{
+      if(done)return;done=true;
+      if(action==='cancel')cancel();
+      if(action==='next') {
+        nextButton.disabled=true; continueButton.disabled=true;
+        $('#videoTrackReviewReason').textContent='Processing next frame…';
+        setCancel(()=>{cancel();if(dialog.open)dialog.close();});
+      } else {if(dialog.open)dialog.close();setCancel(null);}
+      resolve(action);
+    };
+    setCancel(()=>finish('cancel'));
+    nextButton.onclick=()=>finish('next');
+    continueButton.onclick=()=>finish('continue');
+    $('#videoTrackReviewCancel').onclick=()=>{if(done){cancel();if(dialog.open)dialog.close();}else finish('cancel');};
+    dialog.onkeydown=event=>{
+      if(event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)return;
+      if(event.key==='ArrowRight' && !nextButton.disabled){event.preventDefault();finish('next');}
+      else if(event.key==='Enter' && !continueButton.disabled){event.preventDefault();finish('continue');}
+    };
+    dialog.oncancel=event=>{event.preventDefault();if(!done)finish('continue');};
+    if(!dialog.open)dialog.showModal();
   });
 }
 // Font Awesome Free gauge icon (CC BY 4.0); diagnostics contain only locally available information.
@@ -405,11 +501,14 @@ $('#runVideoTrack').onclick = async () => {
   const name = $('#videoTrackFile').value, folder = dir, threshold = Number($('#videoTrackThreshold').value), status = $('#videoTrackStatus');
   if (!name || !folder) return;
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 255 || $('#videoTrackThreshold').value === '') { status.textContent = 'Enter a threshold between 0 and 255.'; return; }
-  const settings = {resolution:Number($('#videoTrackResolution').value), radius:Number($('#videoTrackRadius').value), contrast:Number($('#videoTrackContrast').value), samples:Number($('#videoTrackSamples').value), maxDistance:Number($('#videoTrackMaxDistance').value), zoom:$('#videoTrackZoom').checked, pause:$('#videoTrackPause').checked, split:$('#videoTrackSplit').checked, gpu:$('#videoTrackGpu').checked, seamThreshold:Number($('#videoTrackSeamThreshold').value)};
-  const bounds = [['#videoTrackResolution',settings.resolution,64,1024],['#videoTrackRadius',settings.radius,1,25],['#videoTrackContrast',settings.contrast,0,510],['#videoTrackSamples',settings.samples,1,100],['#videoTrackMaxDistance',settings.maxDistance,1,10000]];
+  const settings = {resolution:Number($('#videoTrackResolution').value), radius:Number($('#videoTrackRadius').value), retryRadius:Number($('#videoTrackRetryRadius').value), retryMaxDistance:Number($('#videoTrackRetryMaxDistance').value), contrast:Number($('#videoTrackContrast').value), samples:Number($('#videoTrackSamples').value), maxDistance:Number($('#videoTrackMaxDistance').value), zoom:$('#videoTrackZoom').checked, pause:$('#videoTrackPause').checked, split:$('#videoTrackSplit').checked, gpu:$('#videoTrackGpu').checked, pixelRefine:$('#videoTrackPixelRefine').checked, seamThreshold:Number($('#videoTrackSeamThreshold').value)};
+  const pauseFrameValue=$('#videoTrackPauseFrame').value;
+  settings.pauseFrame=pauseFrameValue === '' ? null : Number(pauseFrameValue);
+  if(settings.pauseFrame !== null && (!Number.isSafeInteger(settings.pauseFrame) || settings.pauseFrame < 1)) { status.textContent='Enter a whole frame number of 1 or greater.'; return; }
+  const bounds = [['#videoTrackResolution',settings.resolution,64,1024],['#videoTrackRadius',settings.radius,1,25],['#videoTrackRetryRadius',settings.retryRadius,1,100],['#videoTrackRetryMaxDistance',settings.retryMaxDistance,1,10000],['#videoTrackContrast',settings.contrast,0,510],['#videoTrackSamples',settings.samples,1,100],['#videoTrackMaxDistance',settings.maxDistance,1,10000]];
   if (settings.split && ($('#videoTrackSeamThreshold').value === '' || !Number.isFinite(settings.seamThreshold) || settings.seamThreshold <= 0 || settings.seamThreshold > 100)) { status.textContent = 'Enter a discontinuity threshold greater than 0 and at most 100%.'; return; }
   if (bounds.some(([id,value,min,max]) => $(id).value === '' || !Number.isInteger(value) || value < min || value > max)) { status.textContent = 'Check the advanced tracking settings and enter whole numbers within the indicated limits.'; return; }
-  settings.radius /= 100;
+  settings.radius /= 100; settings.retryRadius /= 100;
   const diag = {started:performance.now(), stageStarted:performance.now(), stage:'Opening and decoder check', timings:{}, outcome:'Running', decoder:'Browser default', frames:0, uncertain:0, split:0};
   const graphics = (() => { try { const gl=document.createElement('canvas').getContext('webgl'); if(!gl)return 'WebGL unavailable'; const ext=gl.getExtension('WEBGL_debug_renderer_info'); return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER); } catch { return 'Unavailable'; } })();
   const renderDiagnostics = () => {
@@ -421,7 +520,7 @@ $('#runVideoTrack').onclick = async () => {
       'Output scale: '+(diag.outputScale == null ? 'unknown' : (diag.outputScale*100).toFixed(1)+'%'), 'Estimated frames (packet count): '+(diag.totalFrames ?? 'unknown'),
       'Frames tracked: '+diag.frames, 'Uncertain frames: '+diag.uncertain, 'Frames with discontinuities: '+diag.split, 'Background samples: '+(diag.samples ?? 'unknown'),
       'Decoder: '+diag.decoder+' (actual hardware use is not exposed)', 'Output: VP9 / WebM; browser encoder selection',
-      'Settings: '+JSON.stringify({...settings,radiusPercent:settings.radius*100,matchTolerance:threshold, radius:undefined}),
+      'Settings: '+JSON.stringify({...settings,radiusPercent:settings.radius*100,retryRadiusPercent:settings.retryRadius*100,matchTolerance:threshold, radius:undefined,retryRadius:undefined}),
       'Browser: '+navigator.userAgent, 'Logical CPU cores: '+(navigator.hardwareConcurrency||'unknown'), 'Graphics renderer: '+graphics,
       'WebGPU available: '+(!!navigator.gpu), 'Discontinuity detection: '+(diag.gpuStatus||'CPU'), 'Alignment scoring: '+(diag.gpuAlignment||'CPU'), 'Elapsed: '+((performance.now()-diag.started)/1000).toFixed(2)+' s',
       ...Object.entries(timings).map(([stage,ms])=>stage+': '+(ms/1000).toFixed(2)+' s'),
@@ -431,8 +530,8 @@ $('#runVideoTrack').onclick = async () => {
   const setStage = stage => { const now=performance.now(); diag.timings[diag.stage]=(diag.timings[diag.stage]||0)+now-diag.stageStarted; diag.stage=stage; diag.stageStarted=now; renderDiagnostics(); };
   $('#videoTrackDiagnosticsCopyStatus').textContent=''; renderDiagnostics();
   clearVideoTrackResult();
-  const controls = ['#runVideoTrack','#videoTrackFile','#videoTrackThreshold','#refreshVideoTrackFiles','#videoTrackResolution','#videoTrackRadius','#videoTrackMaxDistance','#videoTrackContrast','#videoTrackSamples','#videoTrackZoom','#videoTrackGpu','#videoTrackPause','#videoTrackSplit','#videoTrackSeamThreshold']; controls.forEach(id => $(id).disabled = true);
-  let input, output, gpuSeams, gpuAlignment, cancelled = false, reviewCancel=null, decodeStage = 'opening the video', decodedFrames = 0;
+  const controls = ['#runVideoTrack','#videoTrackFile','#videoTrackThreshold','#refreshVideoTrackFiles','#videoTrackResolution','#videoTrackRadius','#videoTrackRetryRadius','#videoTrackRetryMaxDistance','#videoTrackMaxDistance','#videoTrackContrast','#videoTrackSamples','#videoTrackZoom','#videoTrackPixelRefine','#videoTrackGpu','#videoTrackPause','#videoTrackPauseFrame','#videoTrackSplit','#videoTrackSeamThreshold']; controls.forEach(id => $(id).disabled = true);
+  let input, output, gpuSeams, gpuAlignment, cancelled = false, reviewCancel=null, stepReview=false, decodeStage = 'opening the video', decodedFrames = 0;
   const cancelButton = $('#cancelVideoTrack'); cancelButton.hidden = false; cancelButton.disabled = false;
   cancelButton.onclick = () => { cancelled = true; cancelButton.disabled = true; status.textContent = 'Cancelling…'; reviewCancel?.(); };
   const checkCancelled = () => { if (cancelled) throw new Error('Cancelled'); };
@@ -468,21 +567,32 @@ $('#runVideoTrack').onclick = async () => {
     const totalFrames = packetStats.packetCount; diag.totalFrames=totalFrames;
     const sink = new m.CanvasSink(track,{poolSize:1}), positions = [];
     let reference, referenceTransform, predicted={dx:0,dy:0,scale:1}, uncertainFrames=0, uncertainTimes=[], splitFrames=0, width, height, sw, sh, transform = {x:0,y:0,scale:1};
-    const live=$('#videoTrackLive'), liveCtx=live.getContext('2d'), snapshot=document.createElement('canvas');
-    snapshot.width=live.width;snapshot.height=live.height;const snapshotCtx=snapshot.getContext('2d');
+    const live=$('#videoTrackLive'), liveCtx=live.getContext('2d');
     liveCtx.clearRect(0,0,live.width,live.height);$('#videoTrackLiveSection').hidden=false;
-    let bounds=null, view=null;
+    // Fixed-resolution tiles preserve earlier pixels as the visible area expands.
+    const previewTiles=new Map(), tileSize=512;
+    let bounds=null, previewScale=null;
     function showTrackedFrame(frame, p) {
-      const right=p.x+width*p.scale,bottom=p.y+p.bottom*p.scale, top=p.y+p.top*p.scale;
-      bounds=bounds ? {left:Math.min(bounds.left,p.x),top:Math.min(bounds.top,top),right:Math.max(bounds.right,right),bottom:Math.max(bounds.bottom,bottom)} : {left:p.x,top,right,bottom};
+      if(previewScale===null) previewScale=Math.min(1,1024/Math.max(width,height));
+      const left=p.x, right=p.x+width*p.scale, top=p.y+p.top*p.scale, bottom=p.y+p.bottom*p.scale;
+      bounds=bounds ? {left:Math.min(bounds.left,left),top:Math.min(bounds.top,top),right:Math.max(bounds.right,right),bottom:Math.max(bounds.bottom,bottom)} : {left,top,right,bottom};
+      const x0=Math.floor(left*previewScale/tileSize),x1=Math.ceil(right*previewScale/tileSize)-1;
+      const y0=Math.floor(top*previewScale/tileSize),y1=Math.ceil(bottom*previewScale/tileSize)-1;
+      for(let ty=y0;ty<=y1;ty++)for(let tx=x0;tx<=x1;tx++) {
+        const key=tx+','+ty;let tile=previewTiles.get(key);
+        if(!tile){const canvas=document.createElement('canvas');canvas.width=canvas.height=tileSize;tile={canvas,ctx:canvas.getContext('2d'),tx,ty};previewTiles.set(key,tile);}
+        tile.ctx.drawImage(frame.canvas,0,p.top,width,p.bottom-p.top,left*previewScale-tx*tileSize,top*previewScale-ty*tileSize,(right-left)*previewScale,(bottom-top)*previewScale);
+      }
       const scale=Math.min(live.width/(bounds.right-bounds.left),live.height/(bounds.bottom-bounds.top))*.9;
-      const next={scale,x:(live.width-(bounds.right-bounds.left)*scale)/2-bounds.left*scale,y:(live.height-(bounds.bottom-bounds.top)*scale)/2-bounds.top*scale};
-      if(view && (next.scale!==view.scale || next.x!==view.x || next.y!==view.y)){snapshotCtx.clearRect(0,0,live.width,live.height);snapshotCtx.drawImage(live,0,0);liveCtx.clearRect(0,0,live.width,live.height);const ratio=next.scale/view.scale;liveCtx.drawImage(snapshot,next.x-view.x*ratio,next.y-view.y*ratio,live.width*ratio,live.height*ratio);}
-      liveCtx.drawImage(frame.canvas,0,p.top,width,p.bottom-p.top,next.x+p.x*scale,next.y+(p.y+p.top*p.scale)*scale,width*p.scale*scale,(p.bottom-p.top)*p.scale*scale);view=next;
+      const x=(live.width-(bounds.right-bounds.left)*scale)/2-bounds.left*scale;
+      const y=(live.height-(bounds.bottom-bounds.top)*scale)/2-bounds.top*scale;
+      liveCtx.clearRect(0,0,live.width,live.height);
+      for(const tile of previewTiles.values()) liveCtx.drawImage(tile.canvas,x+tile.tx*tileSize/previewScale*scale,y+tile.ty*tileSize/previewScale*scale,tileSize/previewScale*scale,tileSize/previewScale*scale);
     }
     if(settings.gpu) { try { gpuAlignment=await createVideoTrackGpuAlignment(); diag.gpuAlignment='WebGPU local search'; } catch(error) { diag.gpuAlignment='CPU fallback: '+error.message; } } else diag.gpuAlignment='CPU';
     if(settings.gpu && settings.split) { try { gpuSeams=await createVideoTrackGpuSeams(); diag.gpuStatus='WebGPU'; } catch(error) { diag.gpuStatus='CPU fallback: '+error.message; } } else diag.gpuStatus=settings.gpu?'CPU (discontinuity detection disabled)':'CPU';
     setStage('Tracking and decoding'); decodeStage = 'tracking'; decodedFrames = 0;
+    const trackingStarted=performance.now(); let trackingPauseMs=0;
     for await (const frame of sink.canvases()) {
       checkCancelled();
       decodedFrames++;
@@ -496,19 +606,22 @@ $('#runVideoTrack').onclick = async () => {
       let frameUncertain=false, uncertaintyReasons=[], reviewMatches=[];
       const reviewReference=reference;
       if (reference) {
-        const searchAnchor={...predicted};
-        const matchSettings={...settings,searchAnchor,sourcePixelX:width/sw,sourcePixelY:height/sh};
-        const wholeTrace=settings.pause ? [] : null;
+        const searchAnchor={...predicted}, previousTransform={...transform};
+        let match;
+        for(let attempt=0;attempt<2;attempt++) {
+        const attemptRadius=attempt ? settings.retryRadius : settings.radius;
+        const matchSettings={...settings,radius:attemptRadius,maxDistance:attempt ? settings.retryMaxDistance : settings.maxDistance,searchAnchor,sourcePixelX:width/sw,sourcePixelY:height/sh};
+        const wholeTrace=(settings.pause || positions.length+1===settings.pauseFrame || stepReview) ? [] : null;
         const largestIndex=seams.length ? edges.slice(0,-1).reduce((best,top,i)=>edges[i+1]-top>edges[best+1]-edges[best]?i:best,0) : -1;
         const largestRange=seams.length ? [edges[largestIndex]*sh/height,edges[largestIndex+1]*sh/height] : null;
         let gpuScores;
         if(gpuAlignment) { try {
           const points=videoTrackFeatures(current,sw,sh,settings.contrast).filter(p=>!largestRange || (p.y>=largestRange[0]+2 && p.y<largestRange[1]-2));
-          if(points.length>=12) gpuScores=await gpuAlignment.score(reference,points,sw,sh,predicted,Math.max(10,Math.round(Math.min(sw,sh)*settings.radius)));
+          if(points.length>=12) gpuScores=await gpuAlignment.score(reference,points,sw,sh,predicted,Math.max(10,Math.round(Math.min(sw,sh)*attemptRadius)));
         } catch(error) { gpuAlignment.destroy(); gpuAlignment=null; diag.gpuAlignment='CPU fallback: '+error.message; } }
-        const match=videoTrackMatch(reference,current,sw,sh,predicted,threshold,{...matchSettings,...(largestRange ? {rowRange:largestRange} : {}),trace:wholeTrace,gpuScores});
+        match=videoTrackMatch(reference,current,sw,sh,searchAnchor,threshold,{...matchSettings,...(largestRange ? {rowRange:largestRange} : {}),trace:wholeTrace,gpuScores});
         const matchName=seams.length ? `Largest block: rows ${edges[largestIndex]}–${edges[largestIndex+1]-1}` : 'Whole frame';
-        if(settings.pause) reviewMatches.push({name:matchName,match,trace:wholeTrace,rowRange:largestRange});
+        if(wholeTrace) reviewMatches.push({name:matchName,match,trace:wholeTrace,rowRange:largestRange});
         // Keep the last reliable transform when the main match is ambiguous.
         if(!match.uncertain) {
           transform={x:referenceTransform.x+referenceTransform.scale*match.dx*width/sw,y:referenceTransform.y+referenceTransform.scale*match.dy*height/sh,scale:referenceTransform.scale*match.scale};
@@ -519,16 +632,19 @@ $('#runVideoTrack').onclick = async () => {
         for(let i=0;i<edges.length-1;i++) {
           const top=edges[i], bottom=edges[i+1]; let blockTransform=transform;
           if(seams.length && i!==largestIndex) {
-            const blockTrace=settings.pause ? [] : null, rowRange=[top*sh/height,bottom*sh/height];
+            const blockTrace=wholeTrace ? [] : null, rowRange=[top*sh/height,bottom*sh/height];
             const blockMatch=match.uncertain ? {dx:searchAnchor.dx,dy:searchAnchor.dy,scale:searchAnchor.scale,uncertain:true,score:Infinity,reason:'largest block match is uncertain'} : videoTrackDirectionalMatch(reference,current,sw,sh,searchAnchor,match,rowRange,threshold,{...matchSettings,trace:blockTrace});
-            if(settings.pause) reviewMatches.push({name:`Rows ${top}–${bottom-1}`,match:blockMatch,trace:blockTrace,rowRange});
+            if(blockTrace) reviewMatches.push({name:`Rows ${top}–${bottom-1}`,match:blockMatch,trace:blockTrace,rowRange});
             if(blockMatch.uncertain) {frameUncertain=true;uncertaintyReasons.push(`rows ${top}–${bottom-1}: ${blockMatch.reason}`);}
             if(Number.isFinite(blockMatch.score) && !blockMatch.reason?.startsWith('poor block match')) blockTransform={x:referenceTransform.x+referenceTransform.scale*blockMatch.dx*width/sw,y:referenceTransform.y+referenceTransform.scale*blockMatch.dy*height/sh,scale:referenceTransform.scale*blockMatch.scale};
           }
           blocks.push({...blockTransform,top,bottom});
         }
-        // A split frame is not a coherent reference for later frames.
-        if(!seams.length && !match.uncertain && (Math.abs(match.dx)>sw*.08||Math.abs(match.dy)>sh*.08||Math.abs(match.scale-1)>.15)) {reference=current;referenceTransform={...transform};predicted={dx:0,dy:0,scale:1};}
+        if(!frameUncertain || attempt===1) break;
+        // Retry the same frame from the last reliable state using the configured retry settings.
+        transform={...previousTransform}; predicted={...searchAnchor};
+        blocks.length=0; frameUncertain=false; uncertaintyReasons=[]; reviewMatches=[];
+        }
       } else {
         reference=current;referenceTransform={...transform};
         for(let i=0;i<edges.length-1;i++) blocks.push({...transform,top:edges[i],bottom:edges[i+1]});
@@ -542,15 +658,33 @@ $('#runVideoTrack').onclick = async () => {
         details.hidden=false;
         list.textContent+=`${item.time.toFixed(2)} s — ${item.reasons.join('; ')}\n`;
       }
-      if(frameUncertain && settings.pause) {
+      if((frameUncertain && settings.pause) || positions.length+1===settings.pauseFrame || stepReview) {
         status.textContent=`Paused at ${Math.max(0,frame.timestamp-(positions[0]?.timestamp ?? frame.timestamp)).toFixed(2)} s for review.`;
-        await videoTrackReviewFrame({frame,current,reference:reviewReference,matches:reviewMatches,width:sw,height:sh,sourceWidth:width,sourceHeight:height,reasons:uncertaintyReasons,setCancel:fn=>{reviewCancel=fn;},cancel:()=>{cancelled=true;}});
-        reviewCancel=null; checkCancelled();
+        const reviewStarted=performance.now();
+        const reviewAction=await videoTrackReviewFrame({frame,frameNumber:positions.length+1,current,reference:reviewReference,matches:reviewMatches,width:sw,height:sh,sourceWidth:width,sourceHeight:height,reasons:uncertaintyReasons,setCancel:fn=>{reviewCancel=fn;},cancel:()=>{cancelled=true;}});
+        trackingPauseMs+=performance.now()-reviewStarted;
+        if(reviewAction!=='next') reviewCancel=null; checkCancelled(); stepReview=reviewAction==='next';
       }
       if (blocks.some(p=>!Number.isFinite(p.scale) || p.scale < .02 || p.scale > 50)) throw new Error('Tracking produced an impractical scale. Try a different threshold or video.');
+      // Build the next reference from this frame in the largest block's coordinate
+      // system, placing split blocks at their independently aligned positions.
+      if(seams.length) {
+        const aligned=document.createElement('canvas'); aligned.width=sw; aligned.height=sh;
+        const ctx=aligned.getContext('2d');ctx.fillStyle='black';ctx.fillRect(0,0,sw,sh);
+        for(const block of blocks) {
+          const relativeScale=block.scale/transform.scale;
+          const x=(block.x-transform.x)/transform.scale*sw/width;
+          const y=((block.y-transform.y)/transform.scale+block.top*relativeScale)*sh/height;
+          ctx.drawImage(frame.canvas,0,block.top,width,block.bottom-block.top,x,y,sw*relativeScale,(block.bottom-block.top)*sh/height*relativeScale);
+        }
+        reference=videoTrackGray(aligned,sw,sh);
+      } else reference=current;
+      referenceTransform={...transform};predicted={dx:0,dy:0,scale:1};
       positions.push({...transform,blocks,uncertain:frameUncertain,timestamp:frame.timestamp,duration:frame.duration}); diag.frames=positions.length; diag.uncertain=uncertainFrames; diag.split=splitFrames; diag.reasons=uncertainTimes;
       for(const block of blocks) showTrackedFrame(frame,block);
-      status.textContent=`Tracking frame ${positions.length}${totalFrames ? `/${totalFrames}` : ''}… ${uncertainFrames} uncertain matches; ${splitFrames} frames split.`; await videoTrackYield(); if(positions.length%10===0)renderDiagnostics();
+      const remainingSeconds=totalFrames ? Math.max(0,Math.ceil((performance.now()-trackingStarted-trackingPauseMs)/1000/positions.length*(totalFrames-positions.length))) : null;
+      const etc=remainingSeconds===null ? '' : ` — tracking ETC ${Math.floor(remainingSeconds/60)}m ${String(remainingSeconds%60).padStart(2,'0')}s`;
+      status.textContent=`Tracking frame ${positions.length}${totalFrames ? `/${totalFrames} (${Math.min(100,positions.length/totalFrames*100).toFixed(1)}%)${etc}` : ''}… ${uncertainFrames} uncertain matches; ${splitFrames} frames split.`; await videoTrackYield(); if(positions.length%10===0)renderDiagnostics();
     }
     if (!positions.length) throw new Error('The video contains no decodable frames.');
     let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity,minScale=Infinity;
@@ -611,7 +745,7 @@ $('#runVideoTrack').onclick = async () => {
     status.textContent=`Finished ${positions.length} frames at ${outWidth} × ${outHeight} pixels${outputScale<1 ? ` (reduced to ${(outputScale*100).toFixed(1)}% to fit the canvas)` : ''}. The background uses ${chosen.size} sampled frames. ${uncertainFrames} frames had uncertain matches and were excluded from the background. ${splitFrames} frames had detected discontinuities.`;
     diag.outcome='Completed';
   } catch(error) {diag.outcome=cancelled?'Cancelled':'Failed'; diag.error=cancelled?null:(error.name+': '+error.message); if(output && output.state==='started')try{await output.cancel()}catch{} if(cancelled) status.textContent='Processing cancelled.'; else {status.textContent=error.name==='EncodingError' ? `Could not decode the video while ${decodeStage} (after ${decodedFrames} frames). Try playing the file or converting it to a new WebM or MP4, then try again.` : 'Could not track video: '+error.message;console.error(error);}}
-  finally {gpuAlignment?.destroy(); gpuSeams?.destroy(); setStage('Finished'); renderDiagnostics(); cancelButton.hidden=true;cancelButton.onclick=null;input?.dispose();controls.forEach(id=>$(id).disabled=false);$('#runVideoTrack').disabled=!$('#videoTrackFile').value;}
+  finally {const reviewDialog=$('#videoTrackReview'); if(reviewDialog.open)reviewDialog.close(); reviewDialog.onkeydown=null; gpuAlignment?.destroy(); gpuSeams?.destroy(); setStage('Finished'); renderDiagnostics(); cancelButton.hidden=true;cancelButton.onclick=null;input?.dispose();controls.forEach(id=>$(id).disabled=false);$('#runVideoTrack').disabled=!$('#videoTrackFile').value;}
 };
 
 $('#saveVideoTrack').onclick = async () => {
