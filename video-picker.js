@@ -8,7 +8,7 @@ function videoFilenameFields(name) {
   const suffix = match[9] && !/^\d+$/.test(match[9]) ? match[9] : '';
   return [match[1] || '—', [prefix, suffix].filter(Boolean).join(' ') || '—', match[3], time(match[4]), (match[5] === match[3] ? '' : match[5] + ' ') + time(match[6]), match[7], match[8].replace(/x/i, ' × ')];
 }
-for (const id of ['libraryFile', 'editFile', 'videoTrackFile', 'processFile', 'zstackFile']) {
+for (const id of ['libraryFile', 'extractFile', 'editFile', 'videoTrackFile', 'processFile', 'zstackFile']) {
   const select = document.getElementById(id);
   const picker = document.createElement('div'); picker.className = 'video-picker';
   const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'input video-picker-toggle'; toggle.setAttribute('aria-expanded', 'false');
