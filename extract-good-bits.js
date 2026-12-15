@@ -39,18 +39,41 @@ function extractFilename(name, section, index) {
   const duration = `${pad(Math.floor(seconds/3600))}h${pad(Math.floor(seconds%3600/60))}m${pad(seconds%60)}s`;
   return `${match[1]}${dateStamp(start)}_${timeStamp(start)}_to_${dateStamp(end)}_${timeStamp(end)}_${duration}_${match[8]}${match[9]}${suffix}.webm`;
 }
-async function analyzeExtractFile(file) {
+async function analyzeExtractFile(file, onProgress, isCurrent) {
   const m = await import('./mediabunny.mjs');
   const input = new m.Input({formats:m.ALL_FORMATS, source:new m.BlobSource(file)});
+  const preview = document.createElement('video'), previewUrl = URL.createObjectURL(file);
+  let durationHint = 0;
+  preview.preload = 'metadata';
+  preview.onloadedmetadata = () => { if (Number.isFinite(preview.duration)) durationHint = preview.duration; };
+  preview.src = previewUrl;
   try {
     const track = await input.getPrimaryVideoTrack();
     if (!track) throw new Error('This file has no video track.');
-    const times = [];
+    const times = []; let lastUpdate = 0, nextTimelineUpdate = 1, lastPacketEnd = 0;
+    onProgress(times, durationHint, true);
     for await (const packet of new m.EncodedPacketSink(track).packets(undefined, undefined, {metadataOnly:true})) {
-      if (Number.isFinite(packet.timestamp)) times.push(packet.timestamp);
+      if (!isCurrent()) return null;
+      if (Number.isFinite(packet.timestamp)) {
+        times.push(packet.timestamp);
+        lastPacketEnd = Math.max(lastPacketEnd, packet.timestamp + (Number.isFinite(packet.duration) ? packet.duration : 0));
+      }
+      if (performance.now() - lastUpdate >= 250) {
+        lastUpdate = performance.now();
+        const redraw = times.length >= nextTimelineUpdate;
+        onProgress(times, durationHint, redraw);
+        if (redraw) nextTimelineUpdate = Math.max(times.length + 1, times.length * 2);
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
     }
     times.sort((a,b) => a-b);
     if (!times.length) throw new Error('No video frames were found.');
+    const sections = extractSections(times);
+    const duration = Math.max(durationHint, lastPacketEnd, sections[sections.length-1].end);
+    return {file, sections, duration};
+  } finally { input.dispose(); preview.removeAttribute('src'); preview.load(); URL.revokeObjectURL(previewUrl); }
+}
+function extractSections(times) {
     const intervals = [];
     for (let i=1; i<times.length; i++) { const d=times[i]-times[i-1]; if (d>0 && d<1) intervals.push(d); }
     intervals.sort((a,b) => a-b);
@@ -61,11 +84,9 @@ async function analyzeExtractFile(file) {
       last=times[i];
     }
     sections.push({start:Math.max(0,start), end:last+frameLength});
-    const duration = Math.max(await input.computeDuration() || 0, sections[sections.length-1].end);
-    return {file, sections, duration};
-  } finally { input.dispose(); }
+    return sections;
 }
-function showExtractTimeline(analysis) {
+function showExtractTimeline(analysis, checking=false) {
   const bar=$('#extractTimelineBar'), details=$('#extractTimelineDetails'); bar.replaceChildren(); details.replaceChildren();
   let position=0;
   function addSegment(start,end,hasFrames) {
@@ -77,7 +98,7 @@ function showExtractTimeline(analysis) {
     const item=document.createElement('li'); item.textContent=description; details.append(item);
   }
   for (const section of analysis.sections) { addSegment(position,section.start,false); addSegment(section.start,section.end,true); position=section.end; }
-  addSegment(position,analysis.duration,false);
+  if (!checking) addSegment(position,analysis.duration,false);
   $('#extractTimelineEnd').textContent=extractFormatTime(analysis.duration); $('#extractTimeline').hidden=false;
 }
 $('#extractFile').onchange = async () => {
@@ -86,7 +107,18 @@ $('#extractFile').onchange = async () => {
   if (!folder || !name) { $('#extractStatus').textContent='Select a video to get started.'; return; }
   $('#extractStatus').textContent='Checking frame timestamps…';
   try {
-    const file=await (await folder.getFileHandle(name)).getFile(), analysis=await analyzeExtractFile(file);
+    const file=await (await folder.getFileHandle(name)).getFile();
+    if (version!==extractLoadVersion || folder!==dir) return;
+    const analysis=await analyzeExtractFile(file, (times, duration, redraw) => {
+      if (version!==extractLoadVersion || folder!==dir) return;
+      if (redraw) {
+        const sorted=times.slice().sort((a,b)=>a-b);
+        const sections=sorted.length ? extractSections(sorted) : [];
+        const visibleDuration=Math.max(duration, sections.length ? sections[sections.length-1].end : 0);
+        if (visibleDuration > 0) showExtractTimeline({sections,duration:visibleDuration}, true);
+      }
+      $('#extractStatus').textContent=`Checking frame timestamps… ${times.length.toLocaleString()} frames checked.`;
+    }, () => version===extractLoadVersion && folder===dir);
     if (version!==extractLoadVersion || folder!==dir) return;
     extractAnalysis={...analysis,folder,name}; showExtractTimeline(analysis);
     $('#extractStatus').textContent=`Found ${analysis.sections.length} section${analysis.sections.length===1?'':'s'} with frames.`;

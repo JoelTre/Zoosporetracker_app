@@ -8,12 +8,15 @@ function videoFilenameFields(name) {
   const suffix = match[9] && !/^\d+$/.test(match[9]) ? match[9] : '';
   return [match[1] || '—', [prefix, suffix].filter(Boolean).join(' ') || '—', match[3], time(match[4]), (match[5] === match[3] ? '' : match[5] + ' ') + time(match[6]), match[7], match[8].replace(/x/i, ' × ')];
 }
-for (const id of ['libraryFile', 'extractFile', 'editFile', 'videoTrackFile', 'processFile', 'zstackFile']) {
+for (const id of ['libraryFile', 'extractFile', 'editFile', 'videoTrackFile', 'segmentFile', 'processFile', 'zstackFile']) {
   const select = document.getElementById(id);
   const picker = document.createElement('div'); picker.className = 'video-picker';
   const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'input video-picker-toggle'; toggle.setAttribute('aria-expanded', 'false');
   const panel = document.createElement('div'); panel.className = 'video-picker-panel'; panel.hidden = true;
   const table = document.createElement('table');
+  const columns = document.createElement('colgroup');
+  for (const width of ['8%', '23%', '15%', '13%', '13%', '14%', '14%']) { const col = document.createElement('col'); col.style.width = width; columns.append(col); }
+  table.append(columns);
   const head = table.createTHead().insertRow();
   for (const title of ['Number', 'Comment', 'Date', 'Start time', 'End time', 'Duration', 'Resolution']) { const th = document.createElement('th'); th.scope = 'col'; th.textContent = title; head.append(th); }
   const body = table.createTBody(); panel.append(table); select.before(picker); picker.append(toggle, panel, select);
@@ -21,11 +24,30 @@ for (const id of ['libraryFile', 'extractFile', 'editFile', 'videoTrackFile', 'p
   function close() { panel.hidden = true; toggle.setAttribute('aria-expanded', 'false'); }
   function render() {
     toggle.disabled = select.disabled;
-    toggle.textContent = select.selectedOptions[0]?.textContent || 'Select a video';
+    toggle.replaceChildren();
+    if (select.value) {
+      const fields = document.createElement('span'); fields.className = 'video-picker-selected-fields';
+      for (const value of videoFilenameFields(select.value)) { const cell = document.createElement('span'); cell.textContent = value; fields.append(cell); }
+      toggle.append(fields);
+      toggle.setAttribute('aria-label', 'Selected video: ' + select.value);
+    } else {
+      toggle.textContent = select.selectedOptions[0]?.textContent || 'Select a video';
+      toggle.removeAttribute('aria-label');
+    }
     toggle.title = select.value;
     body.replaceChildren();
-    for (const option of select.options) {
-      if (!option.value) continue;
+    const options = Array.from(select.options).filter(option => option.value);
+    options.sort((a, b) => {
+      const aNumber = videoFilenameFields(a.value)[0], bNumber = videoFilenameFields(b.value)[0];
+      if (aNumber === '—' || bNumber === '—') {
+        if (aNumber !== bNumber) return aNumber === '—' ? 1 : -1;
+      } else {
+        const comparison = aNumber.replace(/^0+/, '').length - bNumber.replace(/^0+/, '').length || aNumber.replace(/^0+/, '').localeCompare(bNumber.replace(/^0+/, ''));
+        if (comparison) return comparison;
+      }
+      return a.value.localeCompare(b.value, undefined, {numeric:true, sensitivity:'base'});
+    });
+    for (const option of options) {
       const row = body.insertRow(); row.className = 'video-picker-row';
       const fields = videoFilenameFields(option.value);
       fields.forEach((field, index) => {
