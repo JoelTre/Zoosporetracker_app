@@ -24,8 +24,8 @@ def prepare_tracking(manifest):
         if not isinstance(ident, int) or ident <= 0 or ident in classes or kind not in ('pdms', 'zoospore'):
             raise ValueError('Manifest object IDs or classes are invalid.')
         classes[ident] = kind
-    if 'pdms' not in classes.values() or 'zoospore' not in classes.values():
-        raise ValueError('Mark at least one PDMS object and one zoospore before processing.')
+    if 'pdms' not in classes.values():
+        raise ValueError('Mark at least one PDMS object before processing.')
     indexed = []
     for i, frame in enumerate(frames):
         if not isinstance(frame, dict) or frame.get('frame_index') != i or not isinstance(frame.get('objects'), list):
@@ -54,3 +54,14 @@ def prepare_tracking(manifest):
             rows.append({'id': ident, 'class': kind, 'original_xy': point, 'stabilized_xy': corrected})
         results.append({'frame_index': frame['frame_index'], 'timestamp_seconds': frame.get('timestamp_seconds'), 'anchor_count': len(shifts), 'shift_xy': shift, 'objects': rows})
     return results
+
+
+def stabilized_canvas(records, width, height):
+    """Return even canvas dimensions and the reference-origin offset."""
+    translations = [(-r['shift_xy'][0], -r['shift_xy'][1]) if r['shift_xy'] is not None else (0, 0) for r in records]
+    left = math.floor(min(0, *(x for x, _ in translations)))
+    top = math.floor(min(0, *(y for _, y in translations)))
+    right = math.ceil(max(width, *(width + x for x, _ in translations)))
+    bottom = math.ceil(max(height, *(height + y for _, y in translations)))
+    canvas_width, canvas_height = right - left, bottom - top
+    return canvas_width + canvas_width % 2, canvas_height + canvas_height % 2, -left, -top

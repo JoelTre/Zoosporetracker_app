@@ -11,7 +11,7 @@ if errorlevel 1 goto fail
 python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 if errorlevel 1 goto fail
 set SAM2_BUILD_CUDA=0
-python -m pip install "git+https://github.com/facebookresearch/sam2.git" fastapi uvicorn python-multipart opencv-python
+python -m pip install "git+https://github.com/facebookresearch/sam2.git" fastapi uvicorn python-multipart opencv-python av
 if errorlevel 1 goto fail
 python -c "from urllib.request import urlretrieve; from pathlib import Path; p=Path('sam2.1_hiera_tiny.pt'); print('Downloading model...') if not p.exists() else print('Model already downloaded'); urlretrieve('https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt', str(p)+'.part') if not p.exists() else None; Path(str(p)+'.part').replace(p) if not p.exists() else None"
 if errorlevel 1 goto fail

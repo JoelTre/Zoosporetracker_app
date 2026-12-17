@@ -27,6 +27,13 @@ class TrackingTests(unittest.TestCase):
         objects=[{'id':1,'class':'pdms'}, {'id':2,'class':'zoospore'}]
         with self.assertRaises(ValueError): prepare_tracking({'schema_version':2,'frame_count':1,'prompt_frame_index':0,'objects':objects,'frames':[{'frame_index':1,'objects':[]}]})
 
+    def test_pdms_only_stabilization(self):
+        objects = [{'id': 1, 'class': 'pdms'}]
+        frames = [{'frame_index': i, 'objects': [{'id': 1, 'class': 'pdms', 'present': True, 'centroid_xy': point}]} for i, point in enumerate(([10, 20], [14, 17]))]
+        result = prepare_tracking({'schema_version': 2, 'frame_count': 2, 'prompt_frame_index': 0, 'objects': objects, 'frames': frames})
+        self.assertEqual(result[1]['shift_xy'], (4, -3))
+        self.assertEqual(result[1]['objects'][0]['stabilized_xy'], (10, 20))
+
     def test_rejects_missing_pdms(self):
         with self.assertRaises(ValueError): prepare_tracking({'schema_version':2,'frame_count':1,'frames':[{'frame_index':0,'objects':[]}], 'objects':[{'id':2,'class':'zoospore'}]})
 
